@@ -18,19 +18,36 @@ use crate::transitions::{find, int_after, object, rfind};
 
 mod fonts;
 
-/// The serialization settings for CMYK print output: DeviceCMYK and CMYK blending groups in the
-/// document's CMYK working space (Coated FOGRA39 when it has none or its profile can't be
-/// written). With `intent` (PDF/X), the working space is also the `GTS_PDFX` output intent, with
-/// `/Trapped /False`. The second value is a warning when the working space's profile was replaced.
-pub(crate) fn print_settings(intent: bool) -> crate::Result<(krilla::SerializeSettings, Option<String>)> {
-    print_settings_with(&designcraft_color::cms::active(), intent)
+/// [`print_settings_and_profile`] without the ICC bytes, kept for tests.
+#[cfg(test)]
+pub(crate) fn print_settings_with(cms: &designcraft_color::cms::Cms, intent: bool) -> crate::Result<(krilla::SerializeSettings, Option<String>)> {
+    let (settings, _, warning) = print_settings_and_profile_with(cms, intent)?;
+    Ok((settings, warning))
 }
 
-/// [`print_settings`] for the working spaces of `cms`.
-pub(crate) fn print_settings_with(cms: &designcraft_color::cms::Cms, intent: bool) -> crate::Result<(krilla::SerializeSettings, Option<String>)> {
+/// The serialization settings for CMYK print output: DeviceCMYK and CMYK blending groups in the
+/// document's CMYK working space (Coated FOGRA39 when it has none or its profile can't be
+/// written), together with the validated ICC profile bytes actually used. With `intent` (PDF/X),
+/// the working space is also the `GTS_PDFX` output intent, with `/Trapped /False`. The third
+/// value is a warning when the working space's profile was replaced.
+pub(crate) fn print_settings_and_profile(intent: bool) -> crate::Result<(krilla::SerializeSettings, Vec<u8>, Option<String>)> {
+    print_settings_and_profile_with(&designcraft_color::cms::active(), intent)
+}
+
+/// [`print_settings_and_profile`] for the working spaces of `cms`.
+pub(crate) fn print_settings_and_profile_with(
+    cms: &designcraft_color::cms::Cms,
+    intent: bool,
+) -> crate::Result<(krilla::SerializeSettings, Vec<u8>, Option<String>)> {
     let write = |color: PrintColor<'_>| if intent { print::settings(color) } else { print::cmyk_blending(color.profile) };
-    let fogra39 = || write(PrintColor::fogra39(craft_cms::builtin::COATED_FOGRA39_ICC));
-    let Ok(space) = cms.output_intent() else { return Ok((fogra39()?, None)) };
+    let fogra39 = || {
+        let profile = craft_cms::builtin::COATED_FOGRA39_ICC;
+        Ok::<_, crate::PdfError>((write(PrintColor::fogra39(profile))?, profile.to_vec()))
+    };
+    let Ok(space) = cms.output_intent() else {
+        let (settings, icc) = fogra39()?;
+        return Ok((settings, icc, None));
+    };
     let registered = space.identifier != "Custom";
     let color = PrintColor {
         profile: &space.icc,
@@ -40,9 +57,10 @@ pub(crate) fn print_settings_with(cms: &designcraft_color::cms::Cms, intent: boo
         info: Some(&space.condition),
     };
     match write(color) {
-        Ok(settings) => Ok((settings, None)),
+        Ok(settings) => Ok((settings, space.icc.into_owned(), None)),
         Err(WriteError::InvalidProfile) => {
-            Ok((fogra39()?, Some(format!("the CMYK working space `{}` couldn't be written to the PDF; Coated FOGRA39 was used", space.condition))))
+            let (settings, icc) = fogra39()?;
+            Ok((settings, icc, Some(format!("the CMYK working space `{}` couldn't be written to the PDF; Coated FOGRA39 was used", space.condition))))
         }
         Err(e) => Err(e.into()),
     }
@@ -140,13 +158,15 @@ pub fn check_pdfx4(pdf: &[u8]) -> Vec<String> {
     if file.as_ref().and_then(|f| info_text(pdf, f, b"GTS_PDFXVersion")).as_deref() != Some("PDF/X-4") {
         issues.push("the document information doesn't name PDF/X-4".into());
     }
-    if !text.contains("pdfxid:GTS_PDFXVersion>PDF/X-4<") {
+    let xmp = file.as_ref().and_then(xmp_metadata);
+    let property = |name: &str| xmp.as_ref().and_then(|x| xmp_property(x, name));
+    if property("pdfxid:GTS_PDFXVersion").as_deref() != Some("PDF/X-4") {
         issues.push("the XMP metadata doesn't name PDF/X-4".into());
     }
-    if !text.contains("<xmp:MetadataDate>") {
+    if property("xmp:MetadataDate").is_none() {
         issues.push("the XMP metadata has no xmp:MetadataDate".into());
     }
-    if !text.contains("<xmpMM:VersionID>") {
+    if property("xmpMM:VersionID").is_none() {
         issues.push("the XMP metadata has no xmpMM:VersionID".into());
     }
     if text.contains("/Interpolate true") {
@@ -172,6 +192,29 @@ pub fn check_pdfx4(pdf: &[u8]) -> Vec<String> {
 /// object; `None` when the file can't be read or doesn't name one.
 pub fn pdfx_version(pdf: &[u8]) -> Option<String> {
     info_text(pdf, &craft_pdf::syntax::Pdf::new(pdf.to_vec()).ok()?, b"GTS_PDFXVersion")
+}
+
+/// The XMP namespaces the PDF/X-4 check reads, by URI, with the prefixes it names them by.
+const XMP_NAMESPACES: &[(&str, &str)] =
+    &[("pdfxid", "http://www.npes.org/pdfx/ns/id/"), ("xmp", "http://ns.adobe.com/xap/1.0/"), ("xmpMM", "http://ns.adobe.com/xap/1.0/mm/")];
+
+/// The catalog's XMP metadata packet as XML, its names in [`XMP_NAMESPACES`] given those
+/// prefixes whatever prefix the packet binds them to and wherever it declares them. Read
+/// strictly: a packet that isn't well-formed (an undefined entity included) names nothing.
+fn xmp_metadata(file: &craft_pdf::syntax::Pdf) -> Option<craft_xml::El> {
+    let xref = file.xref();
+    let catalog = xref.get::<Dict<'_>>(xref.root_id())?;
+    let data = catalog.get::<Stream<'_>>(b"Metadata")?.decoded().ok()?;
+    let names = craft_xml::Canonical::new(XMP_NAMESPACES);
+    craft_xml::Options::canonical(&names).strict().parse(&data).ok()
+}
+
+/// The value of the XMP property `name` (`prefix:local`, a prefix of [`XMP_NAMESPACES`]),
+/// trimmed: written as an element, or as an attribute (the shorthand on `rdf:Description`).
+fn xmp_property(xmp: &craft_xml::El, name: &str) -> Option<String> {
+    std::iter::once(xmp)
+        .chain(xmp.descendants())
+        .find_map(|el| if el.name == name { Some(el.text().trim().to_string()) } else { el.attr(name).map(|v| v.trim().to_string()) })
 }
 
 /// The catalog's `GTS_PDFX` output intents, read as objects (whitespace and object streams

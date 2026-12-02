@@ -59,6 +59,10 @@ impl std::hash::Hasher for ConstantImageHasher {
     fn write(&mut self, _: &[u8]) {}
 }
 
+/// An asset's bytes for this export, its name, and whether they are its preview standing in
+/// for an unavailable linked file.
+pub(crate) type Output = (Arc<Vec<u8>>, String, bool);
+
 pub(crate) struct Exporter<'a> {
     pub doc: &'a Document,
     /// The document's inks with its Ink Manager settings.
@@ -73,6 +77,8 @@ pub(crate) struct Exporter<'a> {
     pub warnings: Vec<String>,
     drawing_items: Vec<designcraft_doc::ItemId>,
     images: HashMap<AssetId, Option<Image>>,
+    /// Each asset's output bytes, read once per export (`None`: nothing to export, warned once).
+    outputs: HashMap<AssetId, Option<Output>>,
     // Immutable export options (including rgb_only) make bytes the complete conversion key.
     // PDF-page/SVG/media routing precedes this path. Failures remain per AssetId.
     images_by_content: ImageContentCache,
@@ -95,7 +101,8 @@ pub(crate) struct Exporter<'a> {
     pub reverse_cmaps: HashMap<u32, Arc<HashMap<u32, char>>>,
     /// Convert CMYK to RGB (PDF/A: krilla needs a CMYK output profile we don't ship yet).
     pub rgb_only: bool,
-    /// PDF/X-1a: RGB process colours converted here with the colour settings' rendering intent.
+    /// PDF/X-1a: RGB process colours converted here with the colour settings' rendering intent and
+    /// black point compensation.
     pub(crate) x1a_process: Option<crate::pdfx1a::ProcessConversion>,
     /// Tagged PDF: the structure in reading order (stories gather their frames' content).
     tags: Vec<TagEntry>,
@@ -118,6 +125,14 @@ impl CoverageImage {
         }
         let grey = rgba.pixels().map(|p| ((u16::from(255 - p[0]) * u16::from(p[3]) + 127) / 255) as u8).collect();
         Some(Self { grey: Arc::new(grey), size })
+    }
+
+    /// The coverage as a grey JPEG (quality 90), for exports that compress images.
+    fn jpeg(&self, interpolate: bool) -> Option<Image> {
+        let img = craft_image_codecs::Image::from_u8(self.size.0, self.size.1, craft_image_codecs::ChannelLayout::Gray, self.grey.to_vec()).ok()?;
+        let options = craft_image_codecs::EncodeOptions { jpeg_quality: 90, ..Default::default() };
+        let buf = craft_image_codecs::encode(&img, craft_image_codecs::Format::Jpeg, &options).ok()?;
+        Image::from_jpeg(buf.into(), interpolate).ok()
     }
 
     /// Coverage given directly, one byte per pixel; `None` when the size doesn't match.
