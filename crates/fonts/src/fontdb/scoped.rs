@@ -62,15 +62,36 @@ impl ScopedFonts<'_> {
             return false;
         }
         let face = self.face(family, style);
-        Self::is_named_style(&face, family, style) || (face.coords.is_empty() && face.style_aliases.iter().any(|alias| norm(alias) == norm(style)))
+        Self::is_named_style(&face, family, style)
+            || (face.coords.is_empty() && Self::names_family(&face, family) && face.style_aliases.iter().any(|alias| norm(alias) == norm(style)))
+    }
+
+    /// Is `face` one `family` names? `face` takes a face's legacy family name
+    /// (`Source Serif 4 Semibold`, name ID 1) to its typographic family and looks the style up
+    /// there, so `Source Serif 4 Semibold` `Regular` finds Source Serif 4 Regular: another
+    /// face, which Find Font and preflight called exact (#2618).
+    fn names_family(face: &FontFace, family: &str) -> bool {
+        let names = |f: &str| f.eq_ignore_ascii_case(&face.family) || face.family_aliases.iter().any(|alias| alias.eq_ignore_ascii_case(f));
+        std::iter::once(family).chain(alternate_names(family)).any(names)
     }
 
     /// Is `face`, found for `family`, named `style` by its own style name or, for an optical-size
     /// face, its WWS names? Not by an alias: a Light face's legacy subfamily is often "Regular".
     fn is_named_style(face: &FontFace, family: &str, style: &str) -> bool {
+        // A style with axis settings (`Regular {wght:650}`) matches by its base name only on a
+        // face those settings apply to (an instance); a static face draws without them.
+        let axes_apply = !style.contains('{') || !face.coords.is_empty();
+        let wws_named = |w: &(String, String)| {
+            std::iter::once(family).chain(alternate_names(family)).any(|f| w.0.eq_ignore_ascii_case(f))
+                && norm(&w.1) == norm(base_style(style))
+                && axes_apply
+        };
+        if !Self::names_family(face, family) {
+            return face.wws.as_ref().is_some_and(wws_named);
+        }
         norm(&face.style) == norm(style)
             // An optical-size face asked for by its WWS names.
-            || face.wws.as_ref().is_some_and(|w| w.0.eq_ignore_ascii_case(family) && norm(&w.1) == norm(style))
+            || face.wws.as_ref().is_some_and(wws_named)
     }
 
     /// Prefer known metric-compatible substitutes, then an appropriate script family. This
@@ -263,12 +284,18 @@ impl ScopedFonts<'_> {
 
     fn find_or_load(&self, family: &str, style: &str) -> Option<Arc<FontFace>> {
         if let Some(f) = self.find(family, style) {
-            // Only the document's fonts, without a face named that style (the closest style, or a
-            // Light face whose legacy subfamily is "Regular"): the installed family, not loaded
-            // yet, may have one (#2619).
+            // Only another style of the family is loaded. Of the document's fonts alone, without a
+            // face named that style (the closest style, or a Light face whose legacy subfamily is
+            // "Regular"): the installed family, not loaded yet, may have one (#2619). Of a family
+            // loaded already: the asked style may have been installed since (#2617).
             #[cfg(not(target_arch = "wasm32"))]
-            if !style.contains('{') && !Self::is_named_style(&f, family, style) && !self.db.is_loaded(family) && self.db.load_cataloged(family) {
-                return self.find(family, style);
+            if !style.contains('{') {
+                if !Self::is_named_style(&f, family, style) && !self.db.is_loaded(family) && self.db.load_cataloged(family) {
+                    return self.find(family, style);
+                }
+                if !Self::is_style(&f, family, style) && self.db.load_cataloged_style(family, style) {
+                    return self.find(family, style);
+                }
             }
             return Some(f);
         }
@@ -277,6 +304,16 @@ impl ScopedFonts<'_> {
             return self.find(family, style);
         }
         None
+    }
+
+    /// Is `face`, found for `family`, the `style` asked for (by its own, a localized or its WWS
+    /// style name), not the closest of another style?
+    #[cfg(not(target_arch = "wasm32"))]
+    fn is_style(face: &FontFace, family: &str, style: &str) -> bool {
+        let ns = norm(style);
+        norm(&face.style) == ns
+            || (face.coords.is_empty() && face.style_aliases.iter().any(|alias| norm(alias) == ns))
+            || face.wws.as_ref().is_some_and(|w| w.0.eq_ignore_ascii_case(family) && norm(&w.1) == ns)
     }
 
     /// The family and style of the face whose PostScript name is `name`, ignoring case (the
