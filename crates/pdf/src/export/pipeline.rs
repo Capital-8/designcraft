@@ -153,7 +153,14 @@ pub fn print_color(doc: &Document, opts: &PdfOptions) -> bool {
 
 /// Like [`export_pdf`], also returning warnings about approximated or dropped features.
 pub fn export_pdf_with_report(doc: &Document, cache: &Cache, opts: &PdfOptions) -> Result<ExportReport> {
-    write::guard(|| export_pdf_with_report_inner(doc, cache, opts))
+    write::guard(|| export_pdf_with_report_inner(doc, cache, opts, &designcraft_color::cms::active()))
+}
+
+/// [`export_pdf_with_report`] with the colour settings of `cms` for the print output, rather than
+/// the process-wide ones other tests share.
+#[cfg(test)]
+pub(crate) fn export_pdf_with_cms(doc: &Document, cache: &Cache, opts: &PdfOptions, cms: &designcraft_color::cms::Cms) -> Result<ExportReport> {
+    write::guard(|| export_pdf_with_report_inner(doc, cache, opts, cms))
 }
 
 /// Whether a PDF of this standard gets its form fields (`add_form_fields` leaves them out of
@@ -191,13 +198,19 @@ fn add_form_fields(bytes: &mut Vec<u8>, warnings: &mut Vec<String>, doc: &Docume
     }
 }
 
-fn export_pdf_with_report_inner(doc: &Document, cache: &Cache, opts: &PdfOptions) -> Result<ExportReport> {
-    export_with_form_fields(doc, cache, opts, true)
+fn export_pdf_with_report_inner(doc: &Document, cache: &Cache, opts: &PdfOptions, cms: &designcraft_color::cms::Cms) -> Result<ExportReport> {
+    export_with_form_fields(doc, cache, opts, cms, true)
 }
 
 /// `hide_field_text`: leave a form-field frame's text out of the page for its widget, and draw it
 /// instead when the fields can't be added (the export is redone once without this).
-fn export_with_form_fields(doc: &Document, cache: &Cache, opts: &PdfOptions, hide_field_text: bool) -> Result<ExportReport> {
+fn export_with_form_fields(
+    doc: &Document,
+    cache: &Cache,
+    opts: &PdfOptions,
+    cms: &designcraft_color::cms::Cms,
+    hide_field_text: bool,
+) -> Result<ExportReport> {
     let sheets = sheets(doc, opts)?;
     let (version, archival) = match opts.standard {
         Standard::None => (PdfVersion::Pdf17, None),
@@ -207,9 +220,14 @@ fn export_with_form_fields(doc: &Document, cache: &Cache, opts: &PdfOptions, hid
     };
     let configuration = write::configuration(version, archival)?;
     let mut warnings = Vec::new();
+    let mut x1a_process = None;
     let (base, cmyk_icc) = if print_color(doc, opts) {
         // An output intent only for PDF/X, as in InDesign.
-        let (settings, icc, warning) = crate::pdfx::print_settings_and_profile(opts.standard.is_pdfx())?;
+        let (settings, icc, warning) = crate::pdfx::print_settings_and_profile_with(cms, opts.standard.is_pdfx())?;
+        if opts.standard == Standard::PdfX1a {
+            let profile = crate::pdfx::output_profile(cms, warning.is_some());
+            x1a_process = crate::pdfx1a::ProcessConversion::new(&profile, cms.settings().bpc);
+        }
         warnings.extend(warning);
         let pdfx_version = (opts.standard == Standard::PdfX4).then(|| "PDF/X-4".to_string());
         (krilla::SerializeSettings { pdfx_version, ..settings }, Some(icc))
@@ -254,6 +272,7 @@ fn export_with_form_fields(doc: &Document, cache: &Cache, opts: &PdfOptions, hid
         fonts: HashMap::new(),
         reverse_cmaps: HashMap::new(),
         rgb_only: archival.is_some(),
+        x1a_process,
         tags: Vec::new(),
         story_tags: HashMap::new(),
         tag_story: None,
@@ -318,7 +337,7 @@ fn export_with_form_fields(doc: &Document, cache: &Cache, opts: &PdfOptions, hid
     if !added && hide_field_text {
         // The field frames' text was left out for widgets that never arrived: export again with it
         // drawn, so the page shows the text rather than nothing (#2810).
-        return export_with_form_fields(doc, cache, opts, false);
+        return export_with_form_fields(doc, cache, opts, cms, false);
     }
     if opts.standard == Standard::PdfX4 {
         // The XMP dates krilla doesn't write, then check the result after DefaultCMYK is attached.
